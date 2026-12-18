@@ -65,17 +65,24 @@ DimQueue omits job payloads from its logs. Keep sensitive data out of error mess
 
 ## Process multiple queues
 
-Use `DimQueue.process()` to run a single worker across queues that share a Sequelize instance. In this example, `processOrder` and `sendEmail` are your application's handlers.
+Use `DimQueue.process()` to run one worker across queues that share a Sequelize instance and the same jobs table (schema and table name). In this example, `processOrder` and `sendEmail` are your application's handlers.
 
 ```js
 const emails = new DimQueue.Queue(Job, 'emails');
 const consumer = await DimQueue.process([
   { queue: orders, callback: processOrder },
   { queue: emails, callback: sendEmail }
-], { logs: true });
+], { strategy: 'weightedRoundRobin', logs: true });
 ```
 
-The worker processes at most one job per queue in the order shown, waiting for each handler to finish before moving on. Call `await consumer.stop()` to stop the whole worker.
+With both queues busy, this worker processes two orders, then one email, and repeats. It waits for each handler to finish before claiming the next job. Call `await consumer.stop()` to stop the whole worker.
+
+| `strategy` | How the worker chooses the next job |
+| --- | --- |
+| `'oldest'` (default) | Takes the earliest available job across all listed queues, ordered by `available_at`, then `id`. For retries, the new availability time counts. |
+| `'roundRobin'` | Takes up to one job per queue in the order listed each round. |
+| `'weightedRoundRobin'` | For N queues, takes up to N consecutive jobs from the first, N−1 from the second, down to one from the last. Unused slots do not carry over. |
+| `'priority'` | Starts with the first queue before every claim. A busy higher-priority queue can keep later queues waiting indefinitely. |
 
 ## Enqueue a job with an order
 

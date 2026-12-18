@@ -19,17 +19,17 @@ const sqliteClaims = new WeakMap();
 const cancelledClaim = Symbol('cancelled claim');
 
 // Trace only the transactions DimQueue already manages.
-async function runTransaction(queue, operation, txOptions, work, options) {
-  const result = await queue.Job.sequelize.transaction(txOptions, async transaction => {
-    log(options, 'debug', queue.name, `${operation} transaction started.`);
+async function runTransaction(db, scope, operation, txOptions, work, options) {
+  const result = await db.transaction(txOptions, async transaction => {
+    log(options, 'debug', scope, `${operation} transaction started.`);
     try {
       return await work(transaction);
     } catch (error) {
-      log(options, 'debug', queue.name, `${operation} transaction rollback requested.`);
+      log(options, 'debug', scope, `${operation} transaction rollback requested.`);
       throw error;
     }
   });
-  log(options, 'debug', queue.name, `${operation} transaction committed.`);
+  log(options, 'debug', scope, `${operation} transaction committed.`);
   return result;
 }
 
@@ -110,6 +110,45 @@ async function listen(queues, options = {}) {
   return createListener(list, options);
 }
 
+// Skip delayed jobs unless they already need a terminal status.
+function candidateFilter(queue, now) {
+  return {
+    queue_name: queue.name,
+    [Op.or]: [
+      {
+        status: 'pending',
+        [Op.or]: [
+          { available_at: { [Op.lte]: now } },
+          { expires_at: { [Op.lte]: now } },
+          { attempts: { [Op.gte]: queue.maxAttempts } }
+        ]
+      },
+      { status: 'running', lease_until: { [Op.lte]: now } }
+    ]
+  };
+}
+
+async function oldestJob(entries, scope, transaction, options) {
+  const { Job } = entries[0].queue;
+  const postgres = Job.sequelize.getDialect() === 'postgres';
+  const lock = postgres ? 'FOR UPDATE SKIP LOCKED' : 'BEGIN IMMEDIATE';
+  log(options, 'debug', scope, `Checking for available jobs (${lock}).`);
+  const now = new Date();
+  const job = await Job.findOne({
+    transaction,
+    lock: postgres,
+    skipLocked: postgres,
+    where: { [Op.or]: entries.map(({ queue }) => candidateFilter(queue, now)) },
+    order: [['available_at', 'ASC'], ['id', 'ASC']]
+  });
+  if (!job) {
+    log(options, 'debug', scope, 'No available job found.');
+    return null;
+  }
+  const entry = entries.find(({ queue }) => queue.name === job.queue_name);
+  return { ...entry, job };
+}
+
 class Queue {
   #leases = new Map();
   #consumer;
@@ -158,7 +197,7 @@ class Queue {
     if (transaction === undefined) transaction = db.constructor._cls?.get('transaction');
     try {
       const job = postgres && !transaction
-        ? await runTransaction(this, 'Push', {}, create, options)
+        ? await runTransaction(db, this.name, 'Push', {}, create, options)
         : await create(transaction);
       if (options.logs) {
         const expiry = job.expires_at ? ` Expires at ${job.expires_at.toJSON()}.` : '';
@@ -192,6 +231,10 @@ class Queue {
   }
 
   static async process(handlers, options = {}) {
+    const { strategy = 'oldest' } = options;
+    if (!['oldest', 'roundRobin', 'weightedRoundRobin', 'priority'].includes(strategy)) {
+      throw new TypeError("strategy must be 'oldest', 'roundRobin', 'weightedRoundRobin' or 'priority'.");
+    }
     if (!Array.isArray(handlers)) handlers = [handlers];
     if (!handlers.length) {
       throw new TypeError('Expected a { queue, callback } object or a non-empty array of such objects.');
@@ -205,15 +248,21 @@ class Queue {
       if (!(queue instanceof Queue)) throw new TypeError('Expected a queue.');
       if (typeof callback !== 'function') throw new TypeError('Expected a job callback.');
       if (queue.#consumer) throw new Error('This queue is already consuming jobs.');
-      const key = JSON.stringify([queue.Job.options.schema, queue.Job.tableName, queue.name]);
-      if (seen.has(key)) throw new Error('Each queue can appear only once per consumer.');
-      seen.add(key);
+      const first = entries[0]?.queue.Job;
+      if (first && queue.Job.sequelize !== first.sequelize) {
+        throw new Error('Queues must share the same Sequelize instance.');
+      }
+      if (first && (queue.Job.options.schema !== first.options.schema || queue.Job.tableName !== first.tableName)) {
+        throw new Error('Queues must share the same jobs table and schema.');
+      }
+      if (seen.has(queue.name)) throw new Error('Each queue can appear only once per consumer.');
+      seen.add(queue.name);
       entries.push({ queue, callback });
     }
 
     const queues = entries.map(({ queue }) => queue);
     const scope = queues.map(queue => queue.name).join(', ');
-    const state = { stopping: false };
+    const state = { stopping: false, strategy };
     const starting = listen(queues, options);
     let task;
     let closing;
@@ -242,7 +291,7 @@ class Queue {
     try {
       const listener = await starting;
       if (!state.stopping) {
-        log(options, 'system', scope, 'Consumer started.');
+        log(options, 'system', scope, `Consumer started. strategy=${strategy}.`);
         task = Queue.#runConsumer(state, listener, entries, options);
       }
       return consumer;
@@ -253,20 +302,27 @@ class Queue {
   }
 
   static async #runConsumer(consumer, listener, entries, options) {
+    // Only oldest compares queues in one claim. The other strategies visit them in order.
+    const groups = consumer.strategy === 'oldest' ? [entries] : entries.map(entry => [entry]);
     while (!consumer.stopping) {
       let found = false;
-      for (const { queue, callback } of entries) {
-        if (consumer.stopping) return;
+      for (const [index, group] of groups.entries()) {
+        const limit = consumer.strategy === 'weightedRoundRobin' ? groups.length - index : 1;
         try {
-          const job = await queue.claim(options, consumer);
-          if (!job) continue;
+          for (let count = 0; count < limit; count++) {
+            if (consumer.stopping) return;
+            const next = await Queue.#claim(group, options, consumer);
+            if (!next) break;
 
-          found = true;
-          await queue.#execute(job, callback, options);
+            found = true;
+            await next.queue.#execute(next.job, next.callback, options);
+          }
         } catch {
-          // claim/complete/fail already logged the database error. Continue with the next queue.
-          continue;
+          // A failed check does not establish that a higher-priority queue is empty.
+          // claim/complete/fail already logged the database error.
+          if (consumer.strategy === 'priority') break;
         }
+        if (found && consumer.strategy === 'priority') break;
       }
       if (!found && !consumer.stopping) await listener.wait(options);
     }
@@ -295,58 +351,60 @@ class Queue {
     }
   }
 
-  async claim(options, consumer) {
-    const db = this.Job.sequelize;
+  async claim(options) {
+    const next = await Queue.#claim([{ queue: this }], options);
+    return next?.job ?? null;
+  }
+
+  static async #claim(entries, options, consumer) {
+    const db = entries[0].queue.Job.sequelize;
+    const scope = entries.map(({ queue }) => queue.name).join(', ');
     const sqlite = db.getDialect() === 'sqlite';
     const txOptions = sqlite ? { type: Transaction.TYPES.IMMEDIATE } : {};
-    const claim = () => runTransaction(this, 'Claim', txOptions, async transaction => {
+    const claim = () => runTransaction(db, scope, 'Claim', txOptions, async transaction => {
       if (consumer?.stopping) return null;
-      const lease = await this.#claimNext(transaction, options);
+      const next = await oldestJob(entries, scope, transaction, options);
+      if (!next) return null;
+      const lease = await next.queue.#reserve(next.job, transaction, options);
       // Roll back an in-flight reservation if stop() arrived before commit.
       // Once committed, finish that attempt just like a running callback.
       if (lease && consumer?.stopping) throw cancelledClaim;
-      return lease;
+      if (lease) return { ...next, lease };
     }, options);
 
     // Commit each cleanup separately so a backlog cannot hold locks indefinitely.
-    let lease;
+    let next;
     do {
       try {
-        lease = await (sqlite ? sqliteClaim(db, claim) : claim());
+        next = await (sqlite ? sqliteClaim(db, claim) : claim());
       } catch (error) {
         if (error === cancelledClaim) {
-          log(options, 'debug', this.name, 'Claim cancelled by stop().');
+          log(options, 'debug', scope, 'Claim cancelled by stop().');
           return null;
         }
         // Sequelize already retries SQLITE_BUSY. Let the next poll try again.
         if (sqlite && error.original?.code === 'SQLITE_BUSY') {
-          log(options, 'debug', this.name, 'SQLITE_BUSY. Deferring claim until the next check.');
+          log(options, 'debug', scope, 'SQLITE_BUSY. Deferring claim until the next check.');
           return null;
         }
-        logError(options, this.name, 'Claim', error);
+        logError(options, scope, 'Claim', error);
         throw error;
       }
-    } while (lease === undefined);
+    } while (next === undefined);
 
-    if (!lease) return null;
+    if (!next) return null;
+    const { queue, lease } = next;
     if (lease.job.lease_until.getTime() <= Date.now()) {
-      log(options, 'warn', this.name, `Job #${lease.job.id} lease expired before delivery.`);
+      log(options, 'warn', queue.name, `Job #${lease.job.id} lease expired before delivery.`);
       return null;
     }
-    this.#leases.set(lease.job.id, lease);
-    log(options, 'info', this.name, `Job #${lease.job.id} claimed. Attempt ${lease.attempts}/${this.maxAttempts}.`);
-    this.#scheduleRenewal(lease, options);
-    return lease.job;
+    queue.#leases.set(lease.job.id, lease);
+    log(options, 'info', queue.name, `Job #${lease.job.id} claimed. Attempt ${lease.attempts}/${queue.maxAttempts}.`);
+    queue.#scheduleRenewal(lease, options);
+    return next;
   }
 
-  async #claimNext(transaction, options) {
-    const lock = this.Job.sequelize.getDialect() === 'postgres' ? 'FOR UPDATE SKIP LOCKED' : 'BEGIN IMMEDIATE';
-    log(options, 'debug', this.name, `Checking for available jobs (${lock}).`);
-    const job = await this.#nextJob(new Date(), transaction, options);
-    if (!job) {
-      log(options, 'debug', this.name, 'No available job found.');
-      return null;
-    }
+  async #reserve(job, transaction, options) {
     log(options, 'debug', this.name, `Found job #${job.id} (${job.status}).`);
 
     const now = new Date();
@@ -467,31 +525,6 @@ class Queue {
     this.#stopRenewal(job.id, job.attempts, options);
   }
 
-  // Skip delayed jobs unless they already need a terminal status.
-  #nextJob(now, transaction) {
-    const postgres = this.Job.sequelize.getDialect() === 'postgres';
-    return this.Job.findOne({
-      transaction,
-      lock: postgres,
-      skipLocked: postgres,
-      where: {
-        queue_name: this.name,
-        [Op.or]: [
-          {
-            status: 'pending',
-            [Op.or]: [
-              { available_at: { [Op.lte]: now } },
-              { expires_at: { [Op.lte]: now } },
-              { attempts: { [Op.gte]: this.maxAttempts } }
-            ]
-          },
-          { status: 'running', lease_until: { [Op.lte]: now } }
-        ]
-      },
-      order: [['available_at', 'ASC'], ['id', 'ASC']]
-    });
-  }
-
   #failureValues(job, failedAt, now) {
     if (job.attempts >= this.maxAttempts) {
       return { status: 'failed', lease_until: null };
@@ -535,7 +568,7 @@ class Queue {
     // Publish the retry only on commit, reusing the claim transaction during recovery.
     transaction ??= db.constructor._cls?.get('transaction');
     const count = notifyRetry && !transaction
-      ? await runTransaction(this, 'Retry', {}, update, options)
+      ? await runTransaction(db, this.name, 'Retry', {}, update, options)
       : await update(transaction);
     if (!count || job.status !== 'running') {
       log(options, 'debug', this.name, `UPDATE ${label}: ${count} rows affected.`);

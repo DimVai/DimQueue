@@ -1,6 +1,6 @@
 {
   "name": "dimqueue",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Background job queues for Sequelize 6 with PostgreSQL and SQLite, automatic lease renewal, retries and multiple workers.",
   "repository": {
     "type": "git",
