@@ -1,0 +1,40 @@
+{
+  "name": "dimqueue",
+  "version": "1.0.0",
+  "description": "Background job queues for Sequelize 6 with PostgreSQL and SQLite, automatic lease renewal, retries and multiple workers.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DimVai/DimQueue.git"
+  },
+  "homepage": "https://github.com/DimVai/DimQueue#readme",
+  "bugs": {
+    "url": "https://github.com/DimVai/DimQueue/issues"
+  },
+  "type": "module",
+  "main": "./dimQueue.js",
+  "exports": "./dimQueue.js",
+  "files": [
+    "dimQueue.js",
+    "listener.js",
+    "log.js",
+    "manual.md"
+  ],
+  "keywords": [
+    "queue",
+    "job-queue",
+    "background-jobs",
+    "sequelize",
+    "postgresql",
+    "sqlite",
+    "worker"
+  ],
+  "peerDependencies": {
+    "sequelize": "^6.37.8"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "author": "DimVai",
+  "license": "MIT"
+}
