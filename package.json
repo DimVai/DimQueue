@@ -1,7 +1,7 @@
 {
   "name": "dimqueue",
-  "version": "1.1.0",
-  "description": "Background job queues for Sequelize 6 with PostgreSQL and SQLite, automatic lease renewal, retries and multiple workers.",
+  "version": "1.2.0",
+  "description": "Background job queues for Sequelize 6 on PostgreSQL and SQLite with retries, automatic lease renewal, multiple workers, queue statistics and M/M/c queueing theory predictions.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/DimVai/DimQueue.git"
@@ -17,7 +17,10 @@
     "dimQueue.js",
     "listener.js",
     "log.js",
-    "manual.md"
+    "manual.md",
+    "queueingTheory.js",
+    "statistics.js",
+    "statisticsHtml.js"
   ],
   "keywords": [
     "queue",
@@ -26,7 +29,11 @@
     "sequelize",
     "postgresql",
     "sqlite",
-    "worker"
+    "worker",
+    "queue-statistics",
+    "queueing-theory",
+    "erlang-c",
+    "worker-utilization"
   ],
   "peerDependencies": {
     "sequelize": "^6.37.8"

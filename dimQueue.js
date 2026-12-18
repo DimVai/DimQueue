@@ -12,6 +12,7 @@
 import { DataTypes, Op, Transaction } from 'sequelize';
 import { createListener, notify } from './listener.js';
 import { log, logError } from './log.js';
+import { statistics } from './statistics.js';
 
 // SQLite uses a single connection for :memory: and permits only one writer per file.
 // Serialize local claims across Queue instances sharing the same Sequelize instance.
@@ -67,6 +68,7 @@ function defineJobModel(db, { tableName = 'jobs', schema } = {}) {
     },
     attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     available_at: { type: DataTypes.DATE, allowNull: false },
+    claimed_at: { type: DataTypes.DATE, defaultValue: null },
     lease_until: { type: DataTypes.DATE, defaultValue: null },
     expires_at: { type: DataTypes.DATE, defaultValue: null },
     last_error: { type: DataTypes.TEXT, defaultValue: null },
@@ -216,6 +218,10 @@ class Queue {
       throw new RangeError('jobId must be a positive integer.');
     }
     return this.Job.findOne({ where: { id: jobId, queue_name: this.name } });
+  }
+
+  async statistics(options) {
+    return statistics(this, options);
   }
 
   async consume(callback, options) {
@@ -430,10 +436,11 @@ class Queue {
     await job.update({
       status: 'running',
       attempts: job.attempts + 1,
+      claimed_at: now,
       lease_until: new Date(Math.min(now.getTime() + leaseMs, deadline))
     }, { transaction });
 
-    log(options, 'debug', this.name, `UPDATE job #${job.id}: pending -> running, attempts=${job.attempts}, lease_until=${job.lease_until.toJSON()}.`, transaction);
+    log(options, 'debug', this.name, `UPDATE job #${job.id}: pending -> running, attempts=${job.attempts}, claimed_at=${job.claimed_at.toJSON()}, lease_until=${job.lease_until.toJSON()}.`, transaction);
     return { job, attempts: job.attempts, leaseMs, deadline };
   }
 

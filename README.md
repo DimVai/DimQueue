@@ -2,7 +2,9 @@
 
 Run background jobs in Node.js using your existing Sequelize 6 connection to PostgreSQL or SQLite. Named queues share one jobs table. You can run several workers on the same queue or have one worker check several queues in a chosen order.
 
-[Εγχειρίδιο στα ελληνικά](./manual.md) · [Installation](#install) · [Worker example](#run-a-worker) · [Retries and timeouts](#retries-and-timeouts)
+Use built-in queue statistics to measure arrival rates and service times. Compare expected wait times for different worker counts with an M/M/c queueing model, or share a static HTML report.
+
+[Εγχειρίδιο στα ελληνικά](./manual.md) · [Installation](#install) · [Worker example](#run-a-worker) · [Queue statistics](#queue-statistics-and-queueing-theory) · [Retries and timeouts](#retries-and-timeouts)
 
 ## Install
 
@@ -19,6 +21,8 @@ npm install dimqueue sequelize@6 pg pg-hstore
 ```sh
 npm install dimqueue sequelize@6 sqlite3
 ```
+
+**Existing jobs tables.** Version 1.2 uses a nullable `claimed_at` column (Sequelize `DataTypes.DATE`) to record when a worker starts an attempt. Add it to existing tables before deploying producers or workers. A plain `Job.sync()` only creates missing tables.
 
 ## Run a worker
 
@@ -62,6 +66,28 @@ All `options` arguments are optional. Set `logs` on the producer and worker sepa
 | `'debug'` | Also traces database operations, notifications, polling, handler execution and lease renewals |
 
 DimQueue omits job payloads from its logs. Keep sensitive data out of error messages, which can appear in the logs. Sequelize's `logging` option controls SQL output separately.
+
+## Queue statistics and queueing theory
+
+How much would a second worker reduce the average wait? Use the same sample of jobs to compare several worker counts.
+
+```js
+const stats = await orders.statistics({ days: 30, workers: 1 });
+console.log(stats.current, stats.counts, stats.observed);
+
+const scenarios = [1, 2, 3].map(workers => stats.predict({ workers }));
+console.table(scenarios, ['workers', 'ready', 'stable', 'rho', 'avgWaitingTime']);
+
+const html = stats.toHtml(); // Send with res.send(html) or save to a file.
+```
+
+- **Current state.** `current` covers the whole queue. The reporting period applies to jobs created within it and defaults to the last 30 days.
+- **Measurements.** `counts` groups jobs by status. `observed` includes retries, arrival rate (λ), service rate per worker (μ) and offered load (λ/μ). Times are in seconds and rates are in jobs per second. Service time measures the final successful attempt.
+- **Predictions.** Passing `workers` adds `theoretical` for that worker count. You can always call `predict({ workers })` without another database query. The M/M/c model assumes Poisson arrivals, exponential service times and identical dedicated workers. Shared workers and frequent retries can make actual waits differ from these estimates.
+
+Check `ready` before using a prediction. If it is false, `reason` explains which data is missing or invalid. When utilization `rho` reaches or exceeds 1, `stable` is false and the model has no finite steady-state mean wait.
+
+`toHtml()` returns a static report in Greek with three worker scenarios. It defaults to dark mode. Use `toHtml(false)` for light mode. The report loads Bootstrap CSS from jsDelivr and works without JavaScript.
 
 ## Process multiple queues
 
